@@ -1,0 +1,17 @@
+# Dependencies and build output
+node_modules/
+dist/
+*.tsbuildinfo
+coverage/
+
+# Local configuration (copy .env.example to .env)
+.env
+
+# Embedded PGlite database and uploaded images
+.data/
+uploads/
+
+# Logs and system files
+*.log
+.DS_Store
+Thumbs.db
