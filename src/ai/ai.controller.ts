@@ -9,6 +9,7 @@ import {
   Post,
   Res,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import type { Response } from 'express';
 import { z } from 'zod';
 import { CurrentAgent, type AuthUser } from '../auth/auth.guard.js';
@@ -33,7 +34,11 @@ const ChatSchema = z.object({
   message: z.string().trim().min(1).max(8000),
 });
 
+/** Every AI call costs money: a tighter per-agent budget than the rest of the API. */
+const AI_LIMIT = Number(process.env.AI_RATE_LIMIT ?? 20);
+
 @Controller('ai')
+@Throttle({ default: { limit: AI_LIMIT, ttl: 60_000 } })
 export class AiController {
   constructor(
     private readonly ai: AiService,
@@ -82,16 +87,19 @@ export class AiController {
   }
 
   @Get('copilot/conversations')
+  @Throttle({ default: { limit: AI_LIMIT * 10, ttl: 60_000 } })
   conversations(@CurrentAgent() agent: AuthUser) {
     return this.copilot.list(agent.id);
   }
 
   @Get('copilot/conversations/:id')
+  @Throttle({ default: { limit: AI_LIMIT * 10, ttl: 60_000 } })
   conversation(@Param('id', ParseIntPipe) id: number, @CurrentAgent() agent: AuthUser) {
     return this.copilot.get(agent.id, id);
   }
 
   @Delete('copilot/conversations/:id')
+  @Throttle({ default: { limit: AI_LIMIT * 10, ttl: 60_000 } })
   @HttpCode(204)
   deleteConversation(@Param('id', ParseIntPipe) id: number, @CurrentAgent() agent: AuthUser) {
     return this.copilot.remove(agent.id, id);
@@ -109,7 +117,8 @@ export class AiController {
     const abort = new AbortController();
     res.on('close', () => abort.abort());
 
-    // Fail before opening the stream if the AI is not configured.
+    // Fail before opening the stream if the AI is not configured (or the
+    // conversation is busy): the client then gets a normal JSON error.
     let events: AsyncGenerator<unknown>;
     try {
       events = this.copilot.chat(agent, body.conversationId, body.message, abort.signal);
@@ -127,10 +136,20 @@ export class AiController {
       return;
     }
 
-    for await (const event of events) {
-      if (abort.signal.aborted) break;
-      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    try {
+      for await (const event of events) {
+        if (abort.signal.aborted) break;
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      }
+    } catch (err) {
+      // The service reports its own errors as events; this is a last resort so
+      // the client never waits on a stream that will not end.
+      if (!res.writableEnded && !abort.signal.aborted) {
+        const message = err instanceof Error ? err.message : String(err);
+        res.write(`data: ${JSON.stringify({ type: 'error', message })}\n\n`);
+      }
+    } finally {
+      if (!res.writableEnded) res.end();
     }
-    res.end();
   }
 }

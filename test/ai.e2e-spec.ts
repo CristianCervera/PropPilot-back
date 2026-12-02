@@ -1,5 +1,5 @@
 import type Anthropic from '@anthropic-ai/sdk';
-import type { INestApplication } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { ClaudeService } from '../src/ai/claude.service.js';
 import type { Client, Property } from '../src/db/schema.js';
 import { authed, createTestApp } from './app.js';
@@ -46,7 +46,7 @@ class FakeClaude extends ClaudeService {
 const claude = new FakeClaude();
 const structured = vi.fn<ClaudeService['structured']>();
 claude.structured = structured as unknown as ClaudeService['structured'];
-let app: INestApplication;
+let app: NestExpressApplication;
 let api: Awaited<ReturnType<typeof authed>>;
 
 beforeAll(async () => {
@@ -197,6 +197,9 @@ describe('copilot chat', () => {
     const results = claude.requests[1].messages.at(-1)!.content as Anthropic.Beta.Messages.BetaToolResultBlockParam[];
     expect(results[0]).toMatchObject({ type: 'tool_result', tool_use_id: 'tu_1' });
     expect(claude.requests[0].tools?.every((t) => 'eager_input_streaming' in t)).toBe(true);
+    // Long conversations are compacted server-side instead of growing forever.
+    expect(claude.requests[0].betas).toContain('compact-2026-01-12');
+    expect(claude.requests[0].context_management?.edits).toEqual([{ type: 'compact_20260112' }]);
 
     const convId = events[0].id;
     const conv = await api.get(`/api/ai/copilot/conversations/${convId}`).expect(200);

@@ -66,7 +66,7 @@ export class ClientsController {
 
   @Delete(':id')
   @HttpCode(204)
-  remove(@Param('id', ParseIntPipe) id: number) {
-    return this.clients.remove(id);
+  remove(@Param('id', ParseIntPipe) id: number, @CurrentAgent() agent: AuthUser) {
+    return this.clients.remove(id, agent);
   }
 }

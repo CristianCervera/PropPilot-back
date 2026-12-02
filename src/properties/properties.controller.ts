@@ -14,13 +14,15 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
-import { randomUUID } from 'node:crypto';
-import path from 'node:path';
-import { diskStorage } from 'multer';
+import { memoryStorage } from 'multer';
 import type { z } from 'zod';
 import { CurrentAgent, type AuthUser } from '../auth/auth.guard.js';
 import { ZodValidationPipe } from '../common/zod-validation.pipe.js';
-import { UPLOADS_DIR } from '../common/uploads.js';
+import {
+  detectImageType,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGES_PER_REQUEST,
+} from '../common/uploads.js';
 import { MatchingService } from '../matching/matching.service.js';
 import { PropertiesService } from './properties.service.js';
 import {
@@ -83,33 +85,35 @@ export class PropertiesController {
 
   @Delete(':id')
   @HttpCode(204)
-  remove(@Param('id', ParseIntPipe) id: number) {
-    return this.properties.remove(id);
+  remove(@Param('id', ParseIntPipe) id: number, @CurrentAgent() agent: AuthUser) {
+    return this.properties.remove(id, agent);
   }
 
   @Post(':id/images')
   @UseInterceptors(
-    FilesInterceptor('images', 12, {
-      limits: { fileSize: 8 * 1024 * 1024 },
+    // Files stay in memory until their content has been checked and the
+    // property is known to exist: nothing unverified ever touches the disk.
+    FilesInterceptor('images', MAX_IMAGES_PER_REQUEST, {
+      limits: { fileSize: MAX_IMAGE_BYTES },
       fileFilter: (_req, file, cb) =>
         IMAGE_TYPES.has(file.mimetype)
           ? cb(null, true)
           : cb(new BadRequestException(tr('Formato de imagen no admitido', 'Unsupported image format')), false),
-      storage: diskStorage({
-        destination: UPLOADS_DIR,
-        filename: (_req, file, cb) =>
-          cb(null, `${randomUUID()}${path.extname(file.originalname).toLowerCase()}`),
-      }),
+      storage: memoryStorage(),
     }),
   )
-  uploadImages(
+  async uploadImages(
     @Param('id', ParseIntPipe) id: number,
     @UploadedFiles() files: Express.Multer.File[],
   ) {
     if (!files?.length) throw new BadRequestException(tr('No se recibieron imágenes', 'No images received'));
+    const images = files.map((f) => ({ data: f.buffer, type: detectImageType(f.buffer) }));
+    if (images.some((i) => !i.type)) {
+      throw new BadRequestException(tr('Formato de imagen no admitido', 'Unsupported image format'));
+    }
     return this.properties.addImages(
       id,
-      files.map((f) => `/uploads/${f.filename}`),
+      images.map((i) => ({ data: i.data, type: i.type! })),
     );
   }
 }
