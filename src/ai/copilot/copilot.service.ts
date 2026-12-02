@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { and, desc, eq } from 'drizzle-orm';
+import { ConflictException, Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { and, desc, eq, isNull, lt, or } from 'drizzle-orm';
 import type { AuthUser } from '../../auth/auth.guard.js';
 import { requestLang, tr } from '../../common/i18n.js';
 import { DB, type Db } from '../../db/database.js';
@@ -21,6 +21,23 @@ export type CopilotEvent =
   | { type: 'done' };
 
 const MAX_TURNS = 12;
+/** A turn that crashed without releasing its lock frees it after this long. */
+const LOCK_MS = 10 * 60_000;
+
+/**
+ * Server-side compaction: when the history approaches the trigger, the API
+ * summarises the older turns and returns a `compaction` block, which is
+ * stored with the assistant content like any other block. History stays
+ * append-only and long conversations stay within the context window.
+ */
+export const COMPACTION_PARAMS = {
+  betas: [...FALLBACK_PARAMS.betas, 'compact-2026-01-12'],
+  fallbacks: FALLBACK_PARAMS.fallbacks,
+  context_management: { edits: [{ type: 'compact_20260112' as const }] },
+} satisfies Pick<
+  Anthropic.Beta.Messages.MessageCreateParams,
+  'betas' | 'fallbacks' | 'context_management'
+>;
 
 function nowInMadrid() {
   const now = new Date();
@@ -91,6 +108,30 @@ export class CopilotService {
       .where(and(eq(conversations.id, id), eq(conversations.agentId, agentId)));
   }
 
+  /** Claims a conversation for one turn; a second concurrent turn gets a 409. */
+  private async lock(agentId: number, id: number): Promise<Conversation> {
+    const now = new Date();
+    const [conv] = await this.db
+      .update(conversations)
+      .set({ busyUntil: new Date(now.getTime() + LOCK_MS) })
+      .where(
+        and(
+          eq(conversations.id, id),
+          eq(conversations.agentId, agentId),
+          or(isNull(conversations.busyUntil), lt(conversations.busyUntil, now)),
+        ),
+      )
+      .returning();
+    if (conv) return conv;
+    await this.find(agentId, id); // 404 if it does not exist
+    throw new ConflictException(
+      tr(
+        'El copiloto ya está respondiendo en esta conversación; espera a que termine.',
+        'The copilot is already answering in this conversation; wait for it to finish.',
+      ),
+    );
+  }
+
   private async find(agentId: number, id: number): Promise<Conversation> {
     const conv = await this.db.query.conversations.findFirst({
       where: and(eq(conversations.id, id), eq(conversations.agentId, agentId)),
@@ -108,16 +149,34 @@ export class CopilotService {
     const api = this.claude.api;
 
     const conv = conversationId
-      ? await this.find(agent.id, conversationId)
+      ? await this.lock(agent.id, conversationId)
       : (
           await this.db
             .insert(conversations)
             .values({
               agentId: agent.id,
               title: userText.slice(0, 70),
+              busyUntil: new Date(Date.now() + LOCK_MS),
             })
             .returning()
         )[0];
+    try {
+      yield* this.run(agent, conv, userText, api, signal);
+    } finally {
+      await this.db
+        .update(conversations)
+        .set({ busyUntil: null })
+        .where(eq(conversations.id, conv.id));
+    }
+  }
+
+  private async *run(
+    agent: AuthUser,
+    conv: Conversation,
+    userText: string,
+    api: Anthropic,
+    signal: AbortSignal,
+  ): AsyncGenerator<CopilotEvent> {
     yield { type: 'conversation', id: conv.id, title: conv.title };
 
     // History is append-only: earlier turns (and their thinking blocks) are
@@ -144,7 +203,7 @@ export class CopilotService {
           {
             model: MODEL,
             max_tokens: 64000,
-            ...FALLBACK_PARAMS,
+            ...COMPACTION_PARAMS,
             thinking: { type: 'adaptive', display: 'summarized' },
             output_config: { effort: 'medium' },
             cache_control: { type: 'ephemeral' },

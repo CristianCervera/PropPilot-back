@@ -50,7 +50,7 @@ export class VisitsController {
 
   @Delete(':id')
   @HttpCode(204)
-  remove(@Param('id', ParseIntPipe) id: number) {
-    return this.visits.remove(id);
+  remove(@Param('id', ParseIntPipe) id: number, @CurrentAgent() agent: AuthUser) {
+    return this.visits.remove(id, agent);
   }
 }

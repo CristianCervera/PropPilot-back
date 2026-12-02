@@ -326,7 +326,7 @@ priorities: 3-5 tareas ordenadas por impacto, cada una con su propertyId/clientI
             type: 'image',
             source: { type: 'base64', media_type: file.mediaType, data: file.data },
           });
-      } else if (/^https:\/\//.test(url)) {
+      } else if (url.startsWith('https://')) {
         blocks.push({ type: 'image', source: { type: 'url', url } });
       }
     }

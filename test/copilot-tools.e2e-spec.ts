@@ -1,11 +1,11 @@
-import type { INestApplication } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { CopilotTools } from '../src/ai/copilot/copilot.tools.js';
 import type { AuthUser } from '../src/auth/auth.guard.js';
 import { ClientsService } from '../src/clients/clients.service.js';
 import { PropertiesService } from '../src/properties/properties.service.js';
 import { createTestApp } from './app.js';
 
-let app: INestApplication;
+let app: NestExpressApplication;
 let tools: CopilotTools;
 let clients: ClientsService;
 let properties: PropertiesService;
@@ -19,7 +19,7 @@ beforeAll(async () => {
 });
 afterAll(() => app.close());
 
-const clientByName = async (name: string) => (await clients.list({ q: name }))[0];
+const clientByName = async (name: string) => (await clients.list({ q: name })).items[0];
 const propertyByText = async (q: string) => (await properties.list({ q })).items[0];
 
 describe('tool definitions', () => {

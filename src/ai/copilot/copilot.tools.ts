@@ -182,9 +182,9 @@ export class CopilotTools {
           type: z.enum(CLIENT_TYPES).optional(),
         }),
         run: async ({ text, statuses, type }) => {
-          const items = await this.clients.list({ q: text, statuses, type });
+          const { items, total } = await this.clients.list({ q: text, statuses, type, limit: 20 });
           return {
-            result: { total: items.length, items: items.slice(0, 20).map(clientForPrompt) },
+            result: { total, items: items.map(clientForPrompt) },
             ui: { kind: 'clients', items: items.slice(0, 12).map((c) => clientCard(c)) },
           };
         },

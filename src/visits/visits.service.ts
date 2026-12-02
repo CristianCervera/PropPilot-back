@@ -1,6 +1,8 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { and, asc, eq, gte, lte, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
+import type { AuthUser } from '../auth/auth.guard.js';
+import { assertCanManage } from '../auth/permissions.js';
 import { patchSchema } from '../common/zod-validation.pipe.js';
 import { tr } from '../common/i18n.js';
 import { DB, type Db } from '../db/database.js';
@@ -75,11 +77,13 @@ export class VisitsService {
     return updated;
   }
 
-  async remove(id: number) {
-    const deleted = await this.db
-      .delete(visits)
-      .where(eq(visits.id, id))
-      .returning({ id: visits.id });
-    if (!deleted.length) throw new NotFoundException(tr('Visita no encontrada', 'Viewing not found'));
+  async remove(id: number, user: AuthUser) {
+    const visit = await this.db.query.visits.findFirst({
+      where: eq(visits.id, id),
+      columns: { agentId: true },
+    });
+    if (!visit) throw new NotFoundException(tr('Visita no encontrada', 'Viewing not found'));
+    assertCanManage(user, visit.agentId);
+    await this.db.delete(visits).where(eq(visits.id, id));
   }
 }

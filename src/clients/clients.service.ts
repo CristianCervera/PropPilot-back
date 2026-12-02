@@ -1,5 +1,8 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { and, desc, eq, ilike, inArray, or, type SQL } from 'drizzle-orm';
+import { and, count, desc, eq, ilike, inArray, or, type SQL } from 'drizzle-orm';
+import type { AuthUser } from '../auth/auth.guard.js';
+import { assertCanManage } from '../auth/permissions.js';
+import { containsPattern } from '../common/like.js';
 import { z } from 'zod';
 import { patchSchema } from '../common/zod-validation.pipe.js';
 import { tr } from '../common/i18n.js';
@@ -23,6 +26,8 @@ export const ClientFiltersSchema = z.object({
     )
     .optional(),
   type: z.enum(CLIENT_TYPES).optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional(),
+  offset: z.coerce.number().int().nonnegative().optional(),
 });
 export type ClientFilters = z.infer<typeof ClientFiltersSchema>;
 
@@ -55,10 +60,10 @@ export type ClientInput = z.infer<typeof ClientInputSchema>;
 export class ClientsService {
   constructor(@Inject(DB) private readonly db: Db) {}
 
-  list(f: ClientFilters) {
+  async list(f: ClientFilters) {
     const c: (SQL | undefined)[] = [];
     if (f.q) {
-      const like = `%${f.q}%`;
+      const like = containsPattern(f.q);
       c.push(
         or(
           ilike(clients.name, like),
@@ -70,11 +75,18 @@ export class ClientsService {
     }
     if (f.statuses?.length) c.push(inArray(clients.status, f.statuses));
     if (f.type) c.push(eq(clients.type, f.type));
-    return this.db
-      .select()
-      .from(clients)
-      .where(and(...c))
-      .orderBy(desc(clients.updatedAt));
+    const where = and(...c);
+    const [items, [{ total }]] = await Promise.all([
+      this.db
+        .select()
+        .from(clients)
+        .where(where)
+        .orderBy(desc(clients.updatedAt), desc(clients.id))
+        .limit(f.limit ?? 200)
+        .offset(f.offset ?? 0),
+      this.db.select({ total: count() }).from(clients).where(where),
+    ]);
+    return { items, total };
   }
 
   async get(id: number) {
@@ -119,11 +131,13 @@ export class ClientsService {
     return updated;
   }
 
-  async remove(id: number) {
-    const deleted = await this.db
-      .delete(clients)
-      .where(eq(clients.id, id))
-      .returning({ id: clients.id });
-    if (!deleted.length) throw new NotFoundException(tr('Cliente no encontrado', 'Client not found'));
+  async remove(id: number, user: AuthUser) {
+    const client = await this.db.query.clients.findFirst({
+      where: eq(clients.id, id),
+      columns: { agentId: true },
+    });
+    if (!client) throw new NotFoundException(tr('Cliente no encontrado', 'Client not found'));
+    assertCanManage(user, client.agentId);
+    await this.db.delete(clients).where(eq(clients.id, id));
   }
 }

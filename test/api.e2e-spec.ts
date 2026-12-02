@@ -1,9 +1,9 @@
-import type { INestApplication } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
 import type { Client, Property, Visit } from '../src/db/schema.js';
-import { ADMIN, authed, createTestApp } from './app.js';
+import { ADMIN, authed, browser, createTestApp } from './app.js';
 
-let app: INestApplication;
+let app: NestExpressApplication;
 let api: Awaited<ReturnType<typeof authed>>;
 
 beforeAll(async () => {
@@ -22,21 +22,67 @@ describe('auth', () => {
 
   it('protects every other route', async () => {
     await request(app.getHttpServer()).get('/api/properties').expect(401);
+    await request(app.getHttpServer()).get('/api/properties').set('Cookie', 'pp_access=nope').expect(401);
+    // Bearer tokens are not accepted: the session lives in httpOnly cookies.
     await request(app.getHttpServer()).get('/api/properties').set('Authorization', 'Bearer nope').expect(401);
   });
 
-  it('logs in with the demo admin (email is case-insensitive)', async () => {
-    const res = await request(app.getHttpServer())
+  it('logs in with the demo admin (email is case-insensitive) and sets httpOnly cookies', async () => {
+    const res = await browser(app)
       .post('/api/auth/login')
       .send({ ...ADMIN, email: ADMIN.email.toUpperCase() })
       .expect(201);
     expect(res.body.user).toMatchObject({ email: ADMIN.email, role: 'admin' });
-    expect(res.body.token).toEqual(expect.any(String));
+    expect(res.body.token).toBeUndefined();
+    const cookies = res.headers['set-cookie'] as unknown as string[];
+    expect(cookies.find((c) => c.startsWith('pp_access='))).toMatch(/HttpOnly.*SameSite=Strict|SameSite=Strict.*HttpOnly/);
+    expect(cookies.find((c) => c.startsWith('pp_refresh='))).toMatch(/Path=\/api\/auth/);
   });
 
   it('rejects wrong credentials and malformed bodies', async () => {
-    await request(app.getHttpServer()).post('/api/auth/login').send({ ...ADMIN, password: 'x' }).expect(401);
-    await request(app.getHttpServer()).post('/api/auth/login').send({ email: 'no' }).expect(400);
+    const anon = browser(app);
+    await anon.post('/api/auth/login').send({ ...ADMIN, password: 'x' }).expect(401);
+    await anon.post('/api/auth/login').send({ email: 'no' }).expect(400);
+  });
+
+  it('refuses state-changing requests without the CSRF header', async () => {
+    await api.agent.post('/api/clients').send({ name: 'Sin cabecera' }).expect(403);
+    await api.agent.delete('/api/properties/1').expect(403);
+  });
+
+  it('rotates the refresh token and revokes it on logout', async () => {
+    const server = app.getHttpServer();
+    const refreshCookie = (res: request.Response) =>
+      (res.headers['set-cookie'] as unknown as string[]).find((c) => c.startsWith('pp_refresh='))!.split(';')[0];
+    const refresh = (cookie: string) =>
+      request(server).post('/api/auth/refresh').set('X-Requested-With', 'PropPilot').set('Cookie', cookie);
+
+    const login = await browser(app).post('/api/auth/login').send(ADMIN).expect(201);
+    const first = refreshCookie(login);
+    const rotated = await refresh(first).expect(200);
+    expect(rotated.body.user.email).toBe(ADMIN.email);
+    const second = refreshCookie(rotated);
+    expect(second).not.toBe(first);
+
+    // The old token no longer works once it has been used.
+    await refresh(first).expect(401);
+
+    await request(server).post('/api/auth/logout').set('X-Requested-With', 'PropPilot').set('Cookie', second).expect(204);
+    await refresh(second).expect(401);
+  });
+
+  it('logout clears the session cookies', async () => {
+    const session = await authed(app);
+    await session.get('/api/auth/me').expect(200);
+    await session.post('/api/auth/logout').expect(204);
+    await session.get('/api/auth/me').expect(401);
+  });
+
+  it('adds security headers', async () => {
+    const res = await request(app.getHttpServer()).get('/api/health').expect(200);
+    expect(res.headers['x-content-type-options']).toBe('nosniff');
+    expect(res.headers['x-frame-options']).toBeDefined();
+    expect(res.headers['x-powered-by']).toBeUndefined();
   });
 
   it('returns the current agent on /auth/me', async () => {
@@ -135,13 +181,35 @@ describe('properties', () => {
 describe('clients', () => {
   const lucia = async () => {
     const res = await api.get('/api/clients?q=Lucía').expect(200);
-    return res.body[0] as Client;
+    return res.body.items[0] as Client;
   };
 
   it('filters by pipeline status', async () => {
     const res = await api.get('/api/clients?statuses=negociando').expect(200);
-    expect((res.body as Client[]).map((c) => c.name)).toContain('James Whitfield');
-    expect((res.body as Client[]).every((c) => c.status === 'negociando')).toBe(true);
+    const items = res.body.items as Client[];
+    expect(items.map((c) => c.name)).toContain('James Whitfield');
+    expect(items.every((c) => c.status === 'negociando')).toBe(true);
+    expect(res.body.total).toBe(items.length);
+  });
+
+  it('paginates', async () => {
+    const all = await api.get('/api/clients').expect(200);
+    const page = await api.get('/api/clients?limit=2&offset=1').expect(200);
+    expect(page.body.total).toBe(all.body.total);
+    expect((page.body.items as Client[]).map((c) => c.id)).toEqual(
+      (all.body.items as Client[]).slice(1, 3).map((c) => c.id),
+    );
+  });
+
+  it('matches search text literally (LIKE wildcards are escaped)', async () => {
+    // `%` only matches notes that really contain a percent sign ("70 %"), not everyone.
+    const all = (await api.get('/api/clients').expect(200)).body.total;
+    const percent = (await api.get('/api/clients?q=%25').expect(200)).body.total;
+    expect(percent).toBe(2);
+    expect(percent).toBeLessThan(all);
+    expect((await api.get('/api/clients?q=Luc_a').expect(200)).body.total).toBe(0);
+    expect((await api.get('/api/clients?q=Lucía').expect(200)).body.total).toBeGreaterThan(0);
+    expect((await api.get('/api/properties?cities=m_drid').expect(200)).body.total).toBe(0);
   });
 
   it('moving a client in the pipeline keeps their preferences', async () => {
@@ -183,7 +251,7 @@ describe('visits', () => {
 
   it('schedules, closes and removes a visit', async () => {
     const [property] = (await api.get('/api/properties?limit=1').expect(200)).body.items as Property[];
-    const [client] = (await api.get('/api/clients').expect(200)).body as Client[];
+    const [client] = (await api.get('/api/clients').expect(200)).body.items as Client[];
     const created = await api
       .post('/api/visits')
       .send({ propertyId: property.id, clientId: client.id, scheduledAt: '2030-01-15T10:00:00Z', durationMin: 60 })
@@ -227,7 +295,7 @@ describe('English (X-Lang: en)', () => {
     expect(res.body.message).toBe('Property not found');
     const bad = await api.get('/api/properties?types=castillo').set('X-Lang', 'en').expect(400);
     expect(bad.body.message).toBe('Invalid data');
-    const login = await request(app.getHttpServer())
+    const login = await browser(app)
       .post('/api/auth/login')
       .set('X-Lang', 'en')
       .send({ ...ADMIN, password: 'x' })

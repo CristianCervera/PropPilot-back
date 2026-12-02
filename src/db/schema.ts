@@ -1,6 +1,7 @@
 import {
   boolean,
   doublePrecision,
+  index,
   integer,
   jsonb,
   pgTable,
@@ -120,7 +121,11 @@ export const clients = pgTable('clients', {
   updatedAt: timestamp('updated_at', { withTimezone: true })
     .notNull()
     .defaultNow(),
-});
+}, (t) => [
+  index('clients_agent_id_idx').on(t.agentId),
+  index('clients_status_idx').on(t.status),
+  index('clients_updated_at_idx').on(t.updatedAt),
+]);
 
 export const properties = pgTable('properties', {
   id: serial('id').primaryKey(),
@@ -159,7 +164,14 @@ export const properties = pgTable('properties', {
   updatedAt: timestamp('updated_at', { withTimezone: true })
     .notNull()
     .defaultNow(),
-});
+}, (t) => [
+  index('properties_status_operation_city_idx').on(t.status, t.operation, t.city),
+  index('properties_price_idx').on(t.price),
+  index('properties_created_at_idx').on(t.createdAt),
+  index('properties_agent_id_idx').on(t.agentId),
+  index('properties_owner_id_idx').on(t.ownerId),
+  index('properties_features_idx').using('gin', t.features),
+]);
 
 export const visits = pgTable('visits', {
   id: serial('id').primaryKey(),
@@ -180,7 +192,12 @@ export const visits = pgTable('visits', {
   createdAt: timestamp('created_at', { withTimezone: true })
     .notNull()
     .defaultNow(),
-});
+}, (t) => [
+  index('visits_scheduled_at_idx').on(t.scheduledAt),
+  index('visits_property_id_idx').on(t.propertyId),
+  index('visits_client_id_idx').on(t.clientId),
+  index('visits_agent_id_idx').on(t.agentId),
+]);
 
 /** Copilot conversations are kept server-side so the full assistant content
  * (including thinking blocks) is replayed unchanged on every turn. */
@@ -193,13 +210,28 @@ export const conversations = pgTable('conversations', {
   messages: jsonb('messages').$type<unknown[]>().notNull().default([]),
   /** UI payloads (cards to render) keyed by tool_use id. */
   toolUi: jsonb('tool_ui').$type<Record<string, unknown>>().notNull().default({}),
+  /** Set while a chat turn is running, so two turns never interleave. */
+  busyUntil: timestamp('busy_until', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true })
     .notNull()
     .defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true })
     .notNull()
     .defaultNow(),
-});
+}, (t) => [index('conversations_agent_updated_idx').on(t.agentId, t.updatedAt)]);
+
+/** Refresh-token sessions. Only a SHA-256 of the token is stored. */
+export const sessions = pgTable('sessions', {
+  id: serial('id').primaryKey(),
+  agentId: integer('agent_id')
+    .notNull()
+    .references(() => agents.id, { onDelete: 'cascade' }),
+  tokenHash: text('token_hash').notNull().unique(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+}, (t) => [index('sessions_agent_id_idx').on(t.agentId)]);
 
 export const clientsRelations = relations(clients, ({ one, many }) => ({
   agent: one(agents, { fields: [clients.agentId], references: [agents.id] }),
@@ -236,3 +268,4 @@ export type NewProperty = typeof properties.$inferInsert;
 export type Visit = typeof visits.$inferSelect;
 export type NewVisit = typeof visits.$inferInsert;
 export type Conversation = typeof conversations.$inferSelect;
+export type Session = typeof sessions.$inferSelect;

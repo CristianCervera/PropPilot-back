@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isAllowedImageUrl } from '../common/uploads.js';
 import { patchSchema } from '../common/zod-validation.pipe.js';
 import {
   OPERATIONS,
@@ -49,7 +50,10 @@ export const PropertyInputSchema = z.object({
   yearBuilt: z.coerce.number().int().min(1700).max(2100).nullish(),
   energyRating: z.enum(['A', 'B', 'C', 'D', 'E', 'F', 'G']).nullish(),
   features: z.array(z.enum(PROPERTY_FEATURES)).default([]),
-  images: z.array(z.string()).default([]),
+  images: z
+    .array(z.string().refine(isAllowedImageUrl, 'Debe ser una imagen subida o una URL https'))
+    .max(60)
+    .default([]),
   address: z.string().nullish(),
   city: z.string().trim().min(1),
   district: z.string().nullish(),
